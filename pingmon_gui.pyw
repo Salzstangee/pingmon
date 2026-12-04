@@ -39,7 +39,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
 APP = "PingMon"
 VERSION = "1.6.3"
 IS_WINDOWS = sys.platform == "win32"
-REPO = "https://github.com/Salzstangee/network-tools"
+REPO = "https://github.com/Salzstangee/pingmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
 SETTINGS_FILE = os.path.expanduser("~/.pingmon_settings.json")
 INSTANCE_PORT = 47231   # loopback port that keeps PingMon single-instance

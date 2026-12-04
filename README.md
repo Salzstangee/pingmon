@@ -5,7 +5,7 @@ A ping monitor in two versions that share one engine and one target list:
 | Version | File | Start |
 |---|---|---|
 | **Console (CLI)**: Linux, macOS, WSL, Windows | `pingmon.py` | `python3 pingmon.py` |
-| **Windows (GUI)**: Win9x-style window | `pingmon_gui.pyw` | [PingMon.exe](https://github.com/Salzstangee/network-tools/releases/latest/download/PingMon.exe), no Python needed |
+| **Windows (GUI)**: Win9x-style window | `pingmon_gui.pyw` | [PingMon.exe](https://github.com/Salzstangee/pingmon/releases/latest/download/PingMon.exe), no Python needed |
 
 The CLI is Python 3 standard library only; the exe has everything bundled.
 
@@ -36,7 +36,7 @@ show you.
 
 ![PingMon for Windows](docs/pingmon-gui.png)
 
-Download: [PingMon.exe](https://github.com/Salzstangee/network-tools/releases/latest/download/PingMon.exe)
+Download: [PingMon.exe](https://github.com/Salzstangee/pingmon/releases/latest/download/PingMon.exe)
 (single file, no install, no Python needed)
 
 `pingmon_gui.pyw` is a Win9x-style window around the same engine as the CLI: target list,
