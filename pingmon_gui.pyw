@@ -37,7 +37,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "PingMon"
-VERSION = "1.6.4"
+VERSION = "1.7.0"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/pingmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
