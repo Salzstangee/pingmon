@@ -46,12 +46,17 @@ INSTANCE_PORT = 47231   # loopback port that keeps PingMon single-instance
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULTS = {"autostart": False, "start_minimized": True, "close_to_tray": False,
             "notify": True, "interval": 1.0, "beep": False, "on_top": False,
-            "check_updates": True, "slow_ms": 100, "mini": False, "mini_pos": None}
+            "check_updates": True, "slow_ms": 100, "mini": False, "mini_pos": None,
+            "public_ip": True}
 REFRESH_MS = 250        # UI poll rate
 GRAPH_POINTS = 600      # samples kept per host (feeds the graph and the wide loss strip)
 GRAPH_WINDOW = 300      # samples the RTT graph spreads across its full width
 LOG_LINES = 500         # event log length
 DOWN_AFTER = 2          # lost pings in a row before a host is DOWN (beep, toast, red tray icon)
+WAN_EVERY = 300         # seconds between public IP checks; at once when this PC's network changes
+WAN_RETRY = 30          # first retry after a failed check, doubling up to WAN_EVERY
+WAN_PLACE_RETRY = 1800  # after a failed ipinfo.io lookup: 1000 a day per public IP, shared by all behind it
+WAN_POLL = 5            # seconds between looks at this PC's own address (nothing is sent)
 
 # Win9x system palette
 FACE = "#c0c0c0"
@@ -880,6 +885,29 @@ def local_preset():
     return gateway + [(s, "DNS server") for s in dns if s != gw]
 
 
+IP_ECHO = ("https://api.ipify.org", "https://checkip.amazonaws.com",   # the caller's IPv4 as text,
+           "https://ipv4.icanhazip.com")                               # no key and no rate limit
+
+
+def public_ip():
+    """This network's public IPv4 address. The services have no IPv6 address, so it is always IPv4.
+    Python on Windows trusts only roots Windows has already fetched; 1.1.1.1's (SSL.com) was not."""
+    for url in IP_ECHO:
+        try:
+            with fetch(url, timeout=8) as resp:
+                return str(ipaddress.ip_address(resp.read(64).decode("ascii").strip()))
+        except (OSError, ValueError, UnicodeError) as e:
+            err = e
+    raise err
+
+
+def ip_place(addr):
+    """City, region, country and network (AS) of a public address, from ipinfo.io (no key needed)."""
+    with fetch(f"https://ipinfo.io/{addr}/json", timeout=8) as resp:
+        info = json.load(resp)
+    return {k: str(info.get(k) or "") for k in ("city", "region", "country", "org")}
+
+
 SCAN_PORTS = {21: "FTP", 22: "SSH", 23: "Telnet", 25: "SMTP", 53: "DNS", 80: "HTTP",
               88: "Kerberos", 110: "POP3", 135: "MS RPC", 139: "NetBIOS", 143: "IMAP",
               389: "LDAP", 443: "HTTPS", 445: "SMB", 465: "SMTPS", 554: "RTSP (camera)",
@@ -1508,6 +1536,9 @@ class App:
         self.items = []             # (host, target) snapshot of the last tick
         self.list_key = self.graph_key = None   # what list and graph showed when last drawn
         self.mini = None            # MiniBar while in mini mode
+        self.wan = None             # (public IP, place) of the last check that got an answer
+        self.wan_ok = False         # the status bar shows that address, not "no answer"
+        self.wan_kick = threading.Event()   # check the public IP now
 
         root.title(f"{APP} - Network Monitor")
         root.configure(bg=FACE)
@@ -1542,6 +1573,8 @@ class App:
         self.v_notify = tk.BooleanVar(value=st["notify"])
         self.v_updates = tk.BooleanVar(value=st["check_updates"])
         self.slow_ms = tk.IntVar(value=st["slow_ms"])
+        self.v_wan = tk.BooleanVar(value=st["public_ip"])
+        self.wan_on = st["public_ip"]   # the same, for the lookup thread
         root.attributes("-topmost", self.on_top.get())
 
         self.build_menu()
@@ -1552,6 +1585,7 @@ class App:
 
         core.load()
         threading.Thread(target=core.worker, daemon=True).start()
+        threading.Thread(target=self.watch_wan, daemon=True).start()
         self.log(f"{APP} {VERSION} started, {len(core.targets)} target(s) loaded", AMBER)
         self.server = server
         if server:
@@ -1626,6 +1660,8 @@ class App:
                           command=self.apply_top)
         v.add_checkbutton(label="Beep on Host Down", underline=0, variable=self.beep,
                           command=self.persist)
+        v.add_checkbutton(label="Show Public IP (asks ipify.org, ipinfo.io)", underline=12,
+                          variable=self.v_wan, command=self.toggle_wan)
         v.add_separator()
         v.add_command(label="Clear Event Log", underline=6, command=self.clear_log)
         m.add_cascade(label="View", underline=0, menu=v)
@@ -1662,6 +1698,8 @@ class App:
         self.ctx.add_separator()
         self.ctx.add_command(label="Copy Address", command=self.copy_selected)
         self.ctx.add_command(label="Remove", command=self.remove_selected)
+
+        self.wan_menu = tk.Menu(self.root)     # filled in wan_popup
 
     def build_toolbar(self):
         bar = tk.Frame(self.root, bg=FACE, bd=1, relief="raised")
@@ -1739,17 +1777,25 @@ class App:
     def build_statusbar(self):
         bar = tk.Frame(self.root, bg=FACE)
         bar.pack(side="bottom", fill="x", padx=2, pady=(0, 2))
+        tk.Label(bar, text="", bg=FACE, width=2).pack(side="right")   # size-grip spot
         self.status = {}
-        for key, width in (("msg", 0), ("targets", 11), ("up", 7), ("down", 8),
-                           ("loss", 22), ("interval", 12), ("clock", 9)):
+        # packed from the right, so in a narrow window the message on the left gives way first
+        for key, width in (("clock", 9), ("interval", 12), ("loss", 22), ("down", 8), ("up", 7),
+                           ("targets", 11), ("wan", None), ("msg", None)):
             lbl = tk.Label(bar, text="", bg=FACE, bd=1, relief="sunken", anchor="w",
-                           padx=3, width=width or None)
+                           padx=3, width=width)
             if key == "msg":
                 lbl.pack(side="left", fill="x", expand=True, padx=(0, 2))
             else:
-                lbl.pack(side="left", padx=(0, 2))
+                lbl.pack(side="right", padx=(0, 2))
             self.status[key] = lbl
-        tk.Label(bar, text="", bg=FACE, width=2).pack(side="left")   # size-grip spot
+        wan = self.status["wan"]
+        for button in ("<Button-1>", "<Button-3>"):
+            wan.bind(button, self.wan_popup)
+        if self.wan_on:
+            wan.config(text="Public IP: checking...")
+        else:
+            wan.pack_forget()
 
     def bind_keys(self):
         r = self.root
@@ -1858,6 +1904,14 @@ class App:
                 left = list(core.targets)
             self.selected = left[min(idx, len(left) - 1)] if left else None
 
+    def copy_wan(self):
+        if self.wan_ok:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(self.wan[0])
+            self.flash(f"Copied {self.wan[0]} to the clipboard.")
+        else:
+            self.flash("Public IP not known right now.")
+
     def copy_selected(self):
         if self.selected:
             self.root.clipboard_clear()
@@ -1928,7 +1982,8 @@ class App:
                              beep=self.beep.get(), autostart=self.v_autostart.get(),
                              start_minimized=self.v_minimized.get(),
                              close_to_tray=self.v_close_tray.get(), notify=self.v_notify.get(),
-                             check_updates=self.v_updates.get(), slow_ms=self.slow_ms.get())
+                             check_updates=self.v_updates.get(), slow_ms=self.slow_ms.get(),
+                             public_ip=self.v_wan.get())
         save_settings(self.settings)
 
     def toggle_autostart(self):
@@ -1952,6 +2007,79 @@ class App:
             return
         self.log("start with Windows " + ("enabled" if on else "disabled"), AMBER)
         self.persist()
+
+    def toggle_wan(self):
+        self.wan_on = self.v_wan.get()
+        lbl = self.status["wan"]
+        if self.wan_on:
+            lbl.pack(side="right", padx=(0, 2), before=self.status["msg"])
+            self.refresh_wan()
+        else:
+            lbl.pack_forget()
+        self.persist()
+
+    def watch_wan(self):
+        """Public IP for the status bar: at start, every WAN_EVERY s, on Refresh Now and at once
+        when this PC's own address towards the internet changes (other network, VPN up or down)."""
+        local, due, wait, places, place_due = None, 0.0, WAN_RETRY, {}, {}
+        while not core.stop.is_set():
+            here = local_address("1.1.1.1")     # asks the routing table, sends nothing
+            kicked = self.wan_kick.is_set()
+            if self.wan_on and (kicked or here != local or time.monotonic() >= due):
+                self.wan_kick.clear()
+                local = here
+                try:
+                    addr = public_ip()
+                except Exception:
+                    self.events.put(("wan", None, None))
+                    due = time.monotonic() + wait
+                    wait = min(wait * 2, WAN_EVERY)     # 30 s, 1, 2, 4, then every 5 min
+                else:
+                    wait = WAN_RETRY
+                    # ipinfo.io once per new address; after a failure again in 30 min or on Refresh
+                    if addr not in places and (kicked or time.monotonic() >= place_due.get(addr, 0)):
+                        try:
+                            places[addr] = ip_place(addr)
+                        except Exception:
+                            place_due[addr] = time.monotonic() + WAN_PLACE_RETRY
+                    self.events.put(("wan", addr, places.get(addr, {})))
+                    due = time.monotonic() + WAN_EVERY
+            self.wan_kick.wait(WAN_POLL)
+
+    def refresh_wan(self):
+        self.status["wan"].config(text="Public IP: checking...")
+        self.wan_kick.set()
+
+    def show_wan(self, addr, place):
+        self.wan_ok = bool(addr)
+        if not self.wan_on:
+            return
+        if not addr:
+            self.status["wan"].config(text="Public IP: no answer")
+            return
+        where = ", ".join(p for p in (place.get("city"), place.get("country")) if p)
+        shown = addr + (f" - {where}" if where else "")
+        self.status["wan"].config(text=f"Public IP {shown}")
+        if not self.wan:
+            self.log(f"public IP {shown}", AMBER)
+        elif addr != self.wan[0]:
+            self.log(f"public IP now {shown} (was {self.wan[0]})", AMBER)
+        self.wan = (addr, place)
+
+    def wan_popup(self, event):
+        """Click on the public IP: where it is and whose network, Copy, Refresh Now."""
+        m, place = self.wan_menu, self.wan[1] if self.wan_ok else {}
+        m.delete(0, "end")
+        for line in (", ".join(p for p in (place.get("city"), place.get("region"),
+                                           place.get("country")) if p), place.get("org")):
+            if line:
+                m.add_command(label=line, state="disabled")
+        if m.index("end") is not None:
+            m.add_separator()
+        m.add_command(label="Copy Public IP", command=self.copy_wan,
+                      state="normal" if self.wan_ok else "disabled")
+        m.add_command(label="Refresh Now", command=self.refresh_wan)
+        m.tk_popup(event.x_root, event.y_root)
 
     def quiet_update_check(self):
         time.sleep(10)      # after a Windows logon the network may not be up yet
@@ -2167,6 +2295,8 @@ class App:
             elif ev[0] == "update":
                 self.log(f"version {ev[1].lstrip('vV')} is available - Help > Check for Updates",
                          AMBER)
+            elif ev[0] == "wan":
+                self.show_wan(*ev[1:])
         with core.lock:
             items = [(h, dict(t, hist=list(t["hist"]))) for h, t in core.targets.items()]
         live = {h for h, _ in items}
@@ -2270,8 +2400,10 @@ class App:
         sent = sum(t["sent"] for _, t in items)
         lost = sum(t["lost"] for _, t in items)
         s = self.status
-        if not s["msg"].cget("text"):
-            s["msg"].config(text="Ready - Target box takes IPs, hostnames, host:port or CIDRs")
+        hint = "Ready - Target box takes IPs, hostnames, host:port or CIDRs"
+        idle = hint if self.ui_font.measure(hint) + 8 <= s["msg"].winfo_width() else "Ready"
+        if s["msg"].cget("text") in ("", hint, "Ready") and s["msg"].cget("text") != idle:
+            s["msg"].config(text=idle)      # the hint only where it fits, never cut off
         for key, opts in (("targets", {"text": f"{len(items)} targets"}),
                           ("up", {"text": f"{up} up"}),
                           ("down", {"text": f"{down} down", "fg": "#a00000" if down else "black"}),

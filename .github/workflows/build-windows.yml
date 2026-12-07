@@ -69,6 +69,19 @@ jobs:
           mtu = gui.find_mtu("127.0.0.1", lambda size, ok: None)
           print(f"::notice::MTU to loopback: {mtu}")
           assert mtu in (1500, 9000), mtu
+          for url in gui.IP_ECHO:   # a fresh Windows must trust their roots without fetching any
+              try:
+                  with gui.fetch(url, timeout=8) as resp:
+                      print(f"::notice::{url}: {resp.read(64).decode().strip()}")
+              except OSError as e:
+                  print(f"::warning::{url}: {e}")
+          ip = gui.public_ip()
+          assert ip.count(".") == 3, ip
+          try:
+              where = gui.ip_place(ip)
+          except OSError as e:      # ipinfo.io without a key may turn shared runner IPs away
+              where = e
+          print(f"::notice::public IP of the runner: {ip}, {where}")
           print("gui ok", gui.VERSION, gui.dns_name("127.0.0.1"))
       - name: Smoke test the window refresh with a real Tk
         shell: python
