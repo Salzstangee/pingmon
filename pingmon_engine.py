@@ -1,34 +1,20 @@
-#!/usr/bin/env python3
 # Copyright (c) 2026 Salzstangee - MIT License, see LICENSE
-"""pingmon - interactive console ping monitor.
+"""The ping engine behind PingMon for Windows (pingmon_gui.pyw).
 
-Commands (type at the > prompt):
-  add <ip|host|cidr> [...]      add targets; a CIDR (10.0.0.0/24) is scanned
-                                and only the reachable addresses are added;
-                                host:port (10.0.0.1:443) is checked by TCP connect
-  del <ip|host|#> [...]         remove targets (by name or list number)
-  clear                         remove every target except the first one
-  clear all                     remove every target
-  list                          show status table once
-  watch                         live table, refreshes until you press Enter
-  interval <sec>                change ping interval (default 1s)
-  help                          show this
-  quit                          exit
+A worker thread pings every target once per INTERVAL, all in parallel: ICMP echo, or a TCP connect
+for host:port. Results go into `targets` under `lock`; the list itself lives in ~/.pingmon_targets.
 """
 
 import ipaddress
 import os
 import platform
 import re
-import shlex
 import socket
 import struct
 import subprocess
-import sys
 import threading
 import time
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 INTERVAL = 1.0          # seconds between ping rounds
@@ -262,42 +248,6 @@ def expand(token):
     # .hosts() drops network/broadcast; it is empty for a single-address /32
     return [str(h) for h in net.hosts()] or [str(net.network_address)]
 
-
-def scan(hosts):
-    """Ping every host in parallel, return the reachable ones, lowest IP first."""
-    alive, done, total = [], 0, len(hosts)
-    with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
-        futures = {pool.submit(ping, h): h for h in hosts}
-        for fut in as_completed(futures):
-            done += 1
-            if fut.result()[0]:
-                alive.append(futures[fut])
-            print(f"\r  scanning {done}/{total} — {len(alive)} up",
-                  end="", flush=True)
-    print()
-    return sorted(alive, key=ipaddress.ip_address)
-
-
-def add_targets(tokens):
-    """Add plain hosts directly; sweep CIDR tokens and add what answers."""
-    for token in tokens:
-        hosts = expand(token)
-        if hosts is None:
-            print(f"  added {token}" if add(token) else f"  {token} already listed")
-            continue
-        if len(hosts) > MAX_SCAN_HOSTS:
-            print(f"  {token} covers {len(hosts)} addresses — "
-                  f"limit is {MAX_SCAN_HOSTS}")
-            continue
-        print(f"  sweeping {token} ({len(hosts)} addresses)")
-        alive = scan(hosts)
-        added = [h for h in alive if add(h)]
-        known = len(alive) - len(added)
-        print(f"  {len(alive)} reachable, {len(added)} added"
-              + (f", {known} already listed" if known else ""))
-    save()
-
-
 def remove(key):
     with lock:
         if key in targets:
@@ -332,68 +282,6 @@ def pct(lost, sent):
         return "<1%"
     return f"{share:.0f}%"
 
-
-def loss_pct(t):
-    return pct(t["lost"], t["sent"])
-
-
-def graph(hist):
-    """Right-aligned strip of the last HISTORY pings: green = reply, red = lost."""
-    bar = "".join("\033[32m█\033[0m" if ok else "\033[31m█\033[0m" for ok in hist)
-    return " " * (HISTORY - len(hist)) + bar
-
-
-def table():
-    with lock:
-        items = list(targets.items())
-    if not items:
-        return "no targets yet — use:  add <ip>\n"
-
-    width = max(len(h) for h, _ in items)
-    width = max(width, 6)
-    up = sum(1 for _, t in items if t["up"] is True)
-    down = sum(1 for _, t in items if t["up"] is False)
-    sent = sum(t["sent"] for _, t in items)
-    lost = sum(t["lost"] for _, t in items)
-
-    header = (f"{'#':>3}  {'HOST':<{width}}  {'STATUS':<9} {'RTT':>8}  "
-              f"{'LOSS':>5}  {'SINCE':<8}  LAST {HISTORY} PINGS")
-    lines = [header, "-" * len(header)]
-    for i, (host, t) in enumerate(items, 1):
-        if t["up"] is True:
-            status = "\033[32m● UP\033[0m     "
-        elif t["up"] is False:
-            status = "\033[31m● DOWN\033[0m   "
-        else:
-            status = "\033[90m● ...\033[0m    "
-        since = t["since"].strftime("%H:%M:%S") if t["since"] else "-"
-        lines.append(f"{i:>3}  {host:<{width}}  {status} {t['rtt']:>8}  "
-                     f"{loss_pct(t):>5}  {since:<8}  {graph(t['hist'])}")
-    lines.append("")
-    lines.append(f"{len(items)} targets — {up} up, {down} down, "
-                 f"{len(items) - up - down} unknown   "
-                 f"{lost}/{sent} pings lost ({pct(lost, sent)})   "
-                 f"(interval {INTERVAL:g}s, {datetime.now():%H:%M:%S})")
-    return "\n".join(lines) + "\n"
-
-
-def watch():
-    print("live view — press Enter to return to the prompt")
-    done = threading.Event()
-
-    def wait_key():
-        try:
-            sys.stdin.readline()
-        except Exception:
-            pass
-        done.set()
-
-    threading.Thread(target=wait_key, daemon=True).start()
-    while not done.is_set():
-        print("\033[H\033[J" + table() + "\n(Enter = back)", flush=True)
-        done.wait(1.0)
-
-
 def load():
     try:
         with open(STATE_FILE) as fh:
@@ -413,69 +301,3 @@ def save():
             fh.write("\n".join(hosts) + "\n")
     except OSError:
         pass
-
-
-def main():
-    global INTERVAL
-
-    load()
-    if sys.argv[1:]:
-        add_targets(sys.argv[1:])
-
-    threading.Thread(target=worker, daemon=True).start()
-
-    print(__doc__.split("\n", 2)[2].strip())
-    print()
-
-    while True:
-        try:
-            raw = input("> ").strip()
-        except (EOFError, KeyboardInterrupt):
-            print()
-            break
-        if not raw:
-            print(table())
-            continue
-
-        parts = shlex.split(raw)
-        cmd, args = parts[0].lower(), parts[1:]
-
-        if cmd in ("quit", "exit", "q"):
-            break
-        elif cmd in ("add", "a"):
-            add_targets(args)
-        elif cmd in ("del", "rm", "remove", "d"):
-            for key in args:
-                gone = remove(key)
-                print(f"  removed {gone}" if gone else f"  no such target: {key}")
-            save()
-        elif cmd in ("clear", "c"):
-            keep_first = not (args and args[0].lower() == "all")
-            gone = clear(keep_first)
-            with lock:
-                left = list(targets)
-            print(f"  removed {gone} target{'s' if gone != 1 else ''}"
-                  + (f", kept {left[0]}" if keep_first and left else ""))
-            save()
-        elif cmd in ("list", "ls", "l"):
-            print(table())
-        elif cmd in ("watch", "w"):
-            watch()
-        elif cmd == "interval":
-            try:
-                INTERVAL = max(1.0, float(args[0]))
-                print(f"  interval = {INTERVAL:g}s")
-            except (IndexError, ValueError):
-                print("  usage: interval <seconds>")
-        elif cmd in ("help", "h", "?"):
-            print(__doc__.split("\n", 2)[2].strip())
-        else:
-            print(f"  unknown command: {cmd}  (try 'help')")
-
-    stop.set()
-    save()
-    print("bye")
-
-
-if __name__ == "__main__":
-    main()

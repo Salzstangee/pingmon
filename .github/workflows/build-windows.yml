@@ -33,7 +33,7 @@ jobs:
         run: |
           import socket, sys
           sys.path.insert(0, ".")
-          import pingmon as p
+          import pingmon_engine as p
           assert p._icmp is not None, "ICMP API not loaded"
           ok, ms, ttl = p.echo("127.0.0.1")
           assert ok and ttl == 128, ("loopback", ok, ms, ttl)

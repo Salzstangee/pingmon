@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 Salzstangee - MIT License, see LICENSE
-"""PingMon for Windows - a Win9x-style GUI on top of pingmon.py.
+"""PingMon for Windows - a Win9x-style ping monitor on top of pingmon_engine.py.
 
-Same engine, same target file (~/.pingmon_targets) as the console version;
-only the front end differs. tkinter only; the tray icon additionally needs
+Targets are kept in ~/.pingmon_targets. tkinter only; the tray icon additionally needs
 pystray + pillow (bundled into PingMon.exe) and is simply left out without them.
 """
 
@@ -28,7 +27,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tkinter import filedialog, messagebox
 
-import pingmon as core
+import pingmon_engine as core
 
 try:
     import pystray
@@ -64,6 +63,7 @@ SHADOW = "#808080"
 HILITE = "#ffffff"
 DARK = "#000000"
 NAVY = "#000080"
+CHECKED = "#e0e0e0"     # face of a switched-on toolbar button (Win9x dithers white into the grey)
 # "phosphor" display palette
 SCREEN = "#000000"
 GREEN = "#00ff00"
@@ -238,9 +238,8 @@ ICONS = {
 
 
 def make_icon(name, zoom=1):
-    art = ICONS[name]
     img = tk.PhotoImage(width=16, height=16)
-    for y, row in enumerate(art):
+    for y, row in enumerate(ICONS[name]):
         for x, ch in enumerate(row):
             if ch != ".":
                 img.put(PALETTE[ch], (x, y))
@@ -276,6 +275,60 @@ def dns_name(target):
         return socket.gethostbyaddr(host)[0]
     except (OSError, UnicodeError):
         return ""
+
+
+def label(canvas, x, y, text, anchor, colour, font):
+    """Canvas text on a black patch, so grid and graph lines never run through it."""
+    item = canvas.create_text(x, y, text=text, anchor=anchor, font=font, fill=colour)
+    x0, y0, x1, y1 = canvas.bbox(item)
+    canvas.create_rectangle(x0 - 2, y0, x1 + 2, y1, fill=SCREEN, outline="")
+    canvas.tag_raise(item)
+    return item
+
+
+def screen_text(app, parent, height=6, follow=False):
+    """Black read-only text box with the phosphor colours as tags; shows whole lines only.
+
+    follow: while the box shows its newest line, it keeps showing it when the window resizes.
+    """
+    wrap = tk.Frame(parent, bd=2, relief="sunken")
+    t = tk.Text(wrap, bg=SCREEN, fg=GREEN, font=app.small_mono, bd=0, highlightthickness=0, height=height,
+                wrap="word", cursor="arrow", state="disabled", padx=6, pady=4, selectbackground=NAVY,
+                selectforeground=AMBER, spacing1=1, spacing2=1)
+    sb = tk.Scrollbar(wrap, orient="vertical", command=t.yview)
+    t.at_end = True
+
+    def scrolled(first, last):
+        t.at_end = float(last) >= 1.0
+        sb.set(first, last)
+
+    def resized(event):     # Tk never scrolls past the end: pad so that the top line is never cut
+        inner = event.height - 2 * (int(t.cget("bd")) + int(t.cget("highlightthickness"))) - 8
+        pady = 4 + (inner % (app.small_mono.metrics("linespace") + 1)) // 2
+        if int(t.cget("pady")) != pady:
+            t.configure(pady=pady)
+        if follow and t.at_end:
+            t.see("end")
+
+    t.configure(yscrollcommand=scrolled)
+    sb.pack(side="right", fill="y")
+    t.pack(side="left", fill="both", expand=True)
+    t.indent_px = app.small_mono.measure("0")
+    t.tag_configure("head", foreground=AMBER, font=app.mono, spacing1=2, spacing3=2)
+    t.bind("<Configure>", resized)
+    t.bind("<Control-c>", lambda e: app.root.clipboard_append(t.get("sel.first", "sel.last"))
+           if t.tag_ranges("sel") else None)
+    return wrap, t
+
+
+def text_tag(t, colour, indent=0):
+    """Tag for a colour whose wrapped lines continue `indent` characters in, under the text."""
+    if colour == "head":
+        return colour
+    name = f"{colour}+{indent}"
+    if name not in t.tag_names():
+        t.tag_configure(name, foreground=colour, lmargin2=indent * t.indent_px)
+    return name
 
 
 def bevel(canvas, x0, y0, x1, y1, sunken=False):
@@ -323,6 +376,13 @@ def autostart_get():
             return winreg.QueryValueEx(key, APP)[0]
     except OSError:
         return None
+
+
+def autostart_stale(entry):
+    """A Run entry that starts a file which is gone: the exe was moved. One that still works, like
+    that of an installed copy while another copy runs (a download, a test), is left alone."""
+    paths = entry.split('"')[1::2] if entry else []
+    return entry != launch_command() and any(not os.path.exists(p) for p in paths)
 
 
 def autostart_set(on):
@@ -452,22 +512,49 @@ def tray_image(alert):
 
 
 class ToolButton(tk.Label):
-    """Flat toolbar button that pops up on hover and sinks on click (IE4 style)."""
+    """Flat toolbar button that pops up on hover and sinks on click (IE4 style); a switched-on
+    toggle stays pressed on a lighter face, like a checked Win9x toolbar button."""
 
     def __init__(self, parent, image, text, command):
         super().__init__(parent, image=image, text=text, compound="top",
-                         bg=FACE, relief="flat", bd=1, padx=6, pady=1)
+                         bg=FACE, relief="flat", bd=1, padx=7, pady=2)
         self.command = command
-        self.bind("<Enter>", lambda e: self.config(relief="raised"))
-        self.bind("<Leave>", lambda e: self.config(relief="flat"))
+        self.down = False
+        self.bind("<Enter>", lambda e: self.down or self.config(relief="raised"))
+        self.bind("<Leave>", lambda e: self.config(relief="sunken" if self.down else "flat"))
         self.bind("<ButtonPress-1>", lambda e: self.config(relief="sunken"))
         self.bind("<ButtonRelease-1>", self._release)
 
+    def set_down(self, down):
+        self.down = down
+        self.config(relief="sunken" if down else "flat", bg=CHECKED if down else FACE)
+
     def _release(self, event):
         inside = 0 <= event.x < self.winfo_width() and 0 <= event.y < self.winfo_height()
-        self.config(relief="raised" if inside else "flat")
+        self.config(relief="sunken" if self.down else "raised" if inside else "flat")
         if inside:
             self.command()
+
+
+class SizeGrip(tk.Canvas):
+    """The diagonal ribs in the bottom-right corner; dragging them resizes the window."""
+
+    def __init__(self, parent, root, size):
+        super().__init__(parent, width=size, height=size, bg=FACE, highlightthickness=0, bd=0,
+                         cursor="size_nw_se")
+        self.root, self.start = root, None
+        for i in range(3):
+            o = size - 4 - i * 4
+            for d, colour in ((0, HILITE), (1, SHADOW), (2, SHADOW)):
+                self.create_line(o + d, size, size, o + d, fill=colour)
+        self.bind("<ButtonPress-1>", lambda e: setattr(self, "start", (e.x_root, e.y_root,
+                                                                       root.winfo_width(), root.winfo_height())))
+        self.bind("<B1-Motion>", self.drag)
+
+    def drag(self, e):
+        if self.start and self.root.state() == "normal":
+            x, y, w, h = self.start
+            self.root.geometry(f"{max(1, w + e.x_root - x)}x{max(1, h + e.y_root - y)}")
 
 
 class Dialog(tk.Toplevel):
@@ -506,8 +593,7 @@ class Dialog(tk.Toplevel):
         """Segmented navy progress bar, the Win9x file-copy kind."""
         self.bar.delete("all")
         step = self.SEG_W + self.SEG_GAP
-        segs = int((self.BAR_W - 2) * frac) // step
-        for i in range(segs):
+        for i in range(int((self.BAR_W - 2) * frac) // step):
             x = 3 + i * step
             self.bar.create_rectangle(x, 4, x + self.SEG_W - 1, 17, fill=NAVY, outline="")
 
@@ -977,25 +1063,19 @@ def find_mtu(addr, report):
 
 
 class Console:
-    """One phosphor output pane of the Host Info window, written to from a worker thread."""
+    """One phosphor output pane of the Host Info window, written to from a worker thread.
 
-    def __init__(self, parent, app, title):
-        self.title = title
+    follow: keep the newest line in view (trace route); otherwise the pane stays at its top.
+    """
+
+    COLOURS = {"head": "head", "key": DIMGREEN, "val": GREEN, "warn": AMBER, "bad": RED, "dim": DIMGREEN}
+
+    def __init__(self, parent, app, title, follow=False):
+        self.title, self.follow = title, follow
         self.box = tk.LabelFrame(parent, text=f" {title} ", bg=FACE, bd=2, relief="groove")
-        wrap = tk.Frame(self.box, bd=2, relief="sunken")
+        wrap, self.text = screen_text(app, self.box, follow=follow)
         wrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        self.text = tk.Text(wrap, bg=SCREEN, fg=GREEN, font=app.mono, bd=0, padx=6, pady=4,
-                            highlightthickness=0, wrap="none", cursor="arrow", height=6)
-        sb = tk.Scrollbar(wrap, orient="vertical", command=self.text.yview)
-        self.text.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.text.pack(side="left", fill="both", expand=True)
-        for tag, colour in (("head", AMBER), ("key", DIMGREEN), ("val", GREEN),
-                            ("warn", AMBER), ("bad", RED)):
-            self.text.tag_configure(tag, foreground=colour)
-        self.text.configure(state="disabled")
-        self.text.tag_configure("dim", foreground=DIMGREEN)
-        self.lines = queue.Queue()      # ("line", segs, key) / ("append", key, text) / ("status", text)
+        self.lines = queue.Queue()      # ("line", segs, key, indent) / ("append", key, text) / ("status", text)
         self.busy = False               # ... and None when the job ends
         self.sections = 0
 
@@ -1038,40 +1118,46 @@ class Console:
             if item[0] == "append":         # e.g. a hop's DNS name that arrived later
                 mark = f"line:{item[1]}"
                 if mark in self.text.mark_names():
-                    self.text.insert(mark, item[2], "dim")
+                    self.text.insert(mark, item[2], self.tag("dim", 0))
                 continue
-            _, segs, key = item
+            _, segs, key, indent = item
+            if self.text.compare("end-1c", "!=", "1.0"):     # no empty line below the last one
+                self.text.insert("end", "\n")
             for text, tag in segs:
-                self.text.insert("end", text, tag)
-            if key:
+                self.text.insert("end", text, self.tag(tag, indent))
+            if key is not None:
                 self.text.mark_set(f"line:{key}", "end-1c")
                 self.text.mark_gravity(f"line:{key}", "left")
-            self.text.insert("end", "\n")
         if wrote:
-            self.text.see("end")
+            if self.follow:
+                self.text.see("end")
             self.text.configure(state="disabled")
+
+    def tag(self, name, indent):
+        return text_tag(self.text, self.COLOURS.get(name, GREEN), indent)
 
     def status(self, text):
         self.lines.put(("status", text))
 
-    def out(self, text, tag="val", key=None):
-        self.lines.put(("line", [(text, tag)], key))
+    def out(self, text, tag="val", key=None, indent=0):
+        """One line; where it wraps, it continues `indent` characters in."""
+        self.lines.put(("line", [(text, tag)], key, indent))
 
     def append(self, key, text):
         self.lines.put(("append", key, text))
 
-    def segs(self, *parts):
+    def segs(self, *parts, indent=0):
         """One line from (text, tag) parts."""
-        self.lines.put(("line", list(parts), None))
+        self.lines.put(("line", list(parts), None, indent))
 
     def kv(self, key, value, tag="val"):
-        self.segs((f"{key} ".ljust(19, "."), "key"), (f" {value}", tag))
+        self.segs((f"  {key:<18}", "key"), (value, tag), indent=20)
 
     def section(self, title):
         if self.sections:
             self.out("")        # blank line between sections, not above the first
         self.sections += 1
-        self.out(f"== {title} ".ljust(64, "="), "head")
+        self.out(title, "head")
 
 
 class HostInfo(tk.Toplevel):
@@ -1091,7 +1177,6 @@ class HostInfo(tk.Toplevel):
         self.title(f"Host Info - {target}")
         self.transient(app.root)    # stays above an always-on-top PingMon, hides with it
         self.geometry(f"780x{min(760, self.winfo_screenheight() - 80)}")
-        self.minsize(480, 420)
         self.protocol("WM_DELETE_WINDOW", self.close)
         self.bind("<Escape>", lambda e: self.close())
 
@@ -1108,14 +1193,14 @@ class HostInfo(tk.Toplevel):
                               sashrelief="raised")
         pane.pack(fill="both", expand=True, padx=8)
         self.info = Console(pane, app, "Host Info")
-        self.route = Console(pane, app, "Trace Route")
-        self.tools = Console(pane, app, "Ports & MTU")
+        self.route = Console(pane, app, "Trace Route", follow=True)
+        self.tools = Console(pane, app, "Ports & MTU", follow=True)
         pane.add(self.info.box, minsize=120, height=300, stretch="always")
         pane.add(self.route.box, minsize=90, height=190, stretch="always")
         pane.add(self.tools.box, minsize=90, stretch="always")
-        self.tools.out("Scan Ports  tries the usual TCP ports: which services answer.", "dim")
+        self.tools.out("Scan Ports  tries the usual TCP ports: which services answer.", "dim", indent=12)
         self.tools.out("Find MTU    looks for the biggest packet that gets through unfragmented.",
-                       "dim")
+                       "dim", indent=12)
 
         def button(text, cmd, side="left"):
             b = tk.Button(btns, text=text, width=12, bg=FACE, activebackground=FACE, command=cmd)
@@ -1127,6 +1212,8 @@ class HostInfo(tk.Toplevel):
         self.b_mtu = button("Find MTU", lambda: self.run_tool("searching...", self.mtu))
         button("Close", self.close, "right")
         button("Copy All", self.copy, "right")
+        self.update_idletasks()     # never narrower than the button row
+        self.minsize(max(480, btns.winfo_reqwidth() + 16), 420)
         self.refresh()
         self.trace()
         self.poll()
@@ -1239,7 +1326,7 @@ class HostInfo(tk.Toplevel):
             return
         c.kv("Reverse DNS", name + (f"  (aliases: {', '.join(aliases)})" if aliases else ""))
         back = {a for _, a in core.lookup(name)}
-        c.kv("Forward-confirmed", f"yes, {name} points back" if addrs[0] in back
+        c.kv("Forward check", f"yes, {name} points back" if addrs[0] in back
              else "no, that name resolves elsewhere", "val" if addrs[0] in back else "warn")
 
     def where(self, addr):
@@ -1323,7 +1410,9 @@ class HostInfo(tk.Toplevel):
                 continue
             hop = re.match(r"\s*(\d+)\??:?\s", line)
             found = HOP_ADDR.findall(line) if hop else []
-            c.out(line, key=n if found else None)
+            # a wrapped hop line continues under the address, after the number and the times
+            lead = re.match(r"\s*\d+\??:?\s+(?:(?:<?\d+\s*ms|\*)\s+)*", line) if hop else None
+            c.out(line, key=n if found else None, indent=lead.end() if lead else 0)
             if not hop:
                 continue
             c.status(f"hop {hop.group(1)}")
@@ -1369,7 +1458,7 @@ class HostInfo(tk.Toplevel):
         for port, (state, ms, banner) in found:
             if state == "open":
                 c.segs((f"{port:>6}/tcp  ", "key"), ("open  ", "val"), (f"{ports[port]:<17}", "val"),
-                       (core.fmt_rtt(ms).rjust(7), "dim"), (f"  {banner}" if banner else "", "dim"))
+                       (core.fmt_rtt(ms).rjust(7), "dim"), (f"  {banner}" if banner else "", "dim"), indent=12)
         opened, closed = states.count("open"), states.count("closed")
         if not opened:
             c.out("no open port among these", "warn")
@@ -1490,8 +1579,8 @@ class MiniBar(tk.Toplevel):
         f = app.small_mono
         cw, self.row_h = f.measure("0"), f.metrics("linespace") + 3
         self.rows = [h for h, _ in items]
-        hostw = min(max([len(h) for h in self.rows] + [12]), 24)
-        x_host, x_rtt = 16, 16 + (hostw + 8) * cw      # RTT is right-aligned at x_rtt
+        hostw = max([len(h) for h in self.rows] + [12])     # the whole name, however long
+        x_host, x_rtt = 16, 16 + (hostw + 9) * cw      # RTT is right-aligned at x_rtt
         width = x_rtt + 8 + self.STRIP * 4 + 4
         height = max(len(items), 1) * self.row_h + 2
         if (width, height) != self.size:
@@ -1503,8 +1592,7 @@ class MiniBar(tk.Toplevel):
             mid = top + self.row_h // 2
             status, fg = app.status_of(host, t)
             c.create_oval(5, mid - 4, 13, mid + 4, fill=fg, outline=DARK)
-            name = host if len(host) <= hostw else host[:hostw - 2] + ".."
-            c.create_text(x_host, mid, text=name, anchor="w", font=f, fill=fg)
+            c.create_text(x_host, mid, text=host, anchor="w", font=f, fill=fg)
             c.create_text(x_rtt, mid, text=t["rtt"] if t["up"] else status, anchor="e", font=f,
                           fill=fg)
             seen = [up for up, _ in app.samples.get(host, ())][-self.STRIP:]
@@ -1563,13 +1651,16 @@ class App:
                                         "Tahoma", "DejaVu Sans"], 8, "bold")
         self.mono = pick_font(root, ["Fixedsys", "Terminal", "Lucida Console",
                                      "Courier New", "DejaVu Sans Mono"], 10)
-        self.small_mono = pick_font(root, ["Terminal", "Lucida Console",
-                                           "Courier New", "DejaVu Sans Mono"], 8)
+        self.small_mono = pick_font(root, ["Lucida Console", "Courier New", "DejaVu Sans Mono"], 9)
         root.option_add("*Font", self.ui_font)
+        self.header_h = self.ui_font.metrics("linespace") + 6
 
-        self.icons = {n: make_icon(n) for n in ICONS}
-        self.big_icon = make_icon("app", 2)
-        root.iconphoto(True, self.big_icon, self.icons["app"])
+        # pixel art only scales cleanly by whole numbers: 16 px up to 125 %, 32 px from 150 %
+        zoom = max(1, int(root.winfo_fpixels("1i") / 96 + 0.5))
+        self.icons = {n: make_icon(n, zoom) for n in ICONS}
+        self.big_icon = make_icon("app", 2 * zoom)
+        root.iconphoto(True, make_icon("app", 2), make_icon("app"))
+        self.grip = 12 * zoom
 
         st = self.settings
         core.INTERVAL = float(st["interval"])
@@ -1593,6 +1684,8 @@ class App:
         self.build_statusbar()
         self.build_body()
         self.bind_keys()
+        root.update_idletasks()     # never so narrow that the toolbar or its Add button are cut off
+        root.minsize(max(640, self.toolbar.winfo_reqwidth() + 12), 420)
 
         core.load()
         threading.Thread(target=core.worker, daemon=True).start()
@@ -1602,7 +1695,7 @@ class App:
         if server:
             threading.Thread(target=self.listen, daemon=True).start()
         self.start_tray()
-        if st["autostart"] and autostart_get() != launch_command():
+        if st["autostart"] and autostart_stale(autostart_get()):
             autostart_set(True)     # exe was moved: point the Run entry at the new path
             self.log("autostart entry updated to this program's location", AMBER)
         if st["mini"]:      # quit in mini mode last time
@@ -1728,18 +1821,22 @@ class App:
         tk.Frame(inner, width=2, bd=1, relief="sunken").pack(side="left", fill="y", padx=6)
         ToolButton(inner, self.icons["lookup"], "Info", self.host_info).pack(side="left")
         ToolButton(inner, self.icons["mini"], "Mini", self.enter_mini).pack(side="left")
-        ToolButton(inner, self.icons["top"], "On Top", self.toggle_top).pack(side="left")
+        self.top_button = ToolButton(inner, self.icons["top"], "On Top", self.toggle_top)
+        self.top_button.pack(side="left")
+        self.top_button.set_down(self.on_top.get())
         ToolButton(inner, self.icons["info"], "About",
                    lambda: AboutDialog(self)).pack(side="left")
         tk.Frame(inner, width=2, bd=1, relief="sunken").pack(side="left", fill="y", padx=6)
 
         tk.Label(inner, text="Target:", bg=FACE, underline=0).pack(side="left")
-        self.entry = tk.Entry(inner, width=34, relief="sunken", bd=2, bg="white",
-                              highlightthickness=0, font=self.mono)
-        self.entry.pack(side="left", padx=(4, 4), ipady=1)
-        self.entry.bind("<Return>", lambda e: self.add_from_entry())
+        # Add first from the right, then the box takes what is left: neither is ever cut off
         tk.Button(inner, text="Add", width=7, bg=FACE, activebackground=FACE,
-                  command=self.add_from_entry).pack(side="left")
+                  command=self.add_from_entry).pack(side="right", padx=(0, 4))
+        self.entry = tk.Entry(inner, width=12, relief="sunken", bd=2, bg="white",
+                              highlightthickness=0, font=self.mono)
+        self.entry.pack(side="left", fill="x", expand=True, padx=(4, 4), ipady=1)
+        self.entry.bind("<Return>", lambda e: self.add_from_entry())
+        self.toolbar = inner
 
     def build_body(self):
         pane = tk.PanedWindow(self.root, orient="vertical", bg=FACE, bd=0,
@@ -1747,65 +1844,75 @@ class App:
         pane.pack(fill="both", expand=True, padx=4, pady=(4, 2))
 
         # target list
+        # header on its own canvas above the rows, with a bevelled corner over the scrollbar,
+        # like WlanMon's tables; it follows the rows when they scroll sideways
         top = tk.Frame(pane, bg=FACE, bd=2, relief="sunken")
+        self.list_head = tk.Canvas(top, bg=FACE, height=self.header_h, highlightthickness=0, bd=0)
+        corner = tk.Canvas(top, bg=FACE, height=self.header_h, width=1, highlightthickness=0, bd=0)
+        corner.bind("<Configure>", lambda e: (corner.delete("all"), bevel(corner, 0, 0, e.width, e.height)))
         self.list = tk.Canvas(top, bg=SCREEN, highlightthickness=0, bd=0)
         sb = tk.Scrollbar(top, orient="vertical", command=self.list_yview)
-        self.list.configure(yscrollcommand=sb.set)
-        sb.pack(side="right", fill="y")
-        self.list.pack(side="left", fill="both", expand=True)
+        self.list_hsb = tk.Scrollbar(top, orient="horizontal", command=self.list.xview)
+        self.list.configure(yscrollcommand=sb.set, xscrollcommand=lambda first, last: (
+            self.list_hsb.set(first, last), self.list_head.xview_moveto(first)))
+        self.list_head.grid(row=0, column=0, sticky="ew")
+        corner.grid(row=0, column=1, sticky="nsew")
+        self.list.grid(row=1, column=0, sticky="nsew")
+        sb.grid(row=1, column=1, sticky="ns")
+        self.list_hsb.grid(row=2, column=0, sticky="ew")
+        self.list_hsb.grid_remove()     # only while the columns are wider than the window
+        top.grid_rowconfigure(1, weight=1)
+        top.grid_columnconfigure(0, weight=1)
         self.list.bind("<Button-1>", self.on_click)
         self.list.bind("<Button-3>", self.on_context)
         self.list.bind("<Double-Button-1>", lambda e: self.row_at(e.y) and self.host_info())
         self.list.bind("<MouseWheel>",
                        lambda e: self.list_yview("scroll", -e.delta // 120, "units"))
+        self.list.bind("<Shift-MouseWheel>", lambda e: self.list.xview("scroll", -e.delta // 40, "units"))
         self.list.bind("<Button-4>", lambda e: self.list_yview("scroll", -1, "units"))
         self.list.bind("<Button-5>", lambda e: self.list_yview("scroll", 1, "units"))
         pane.add(top, minsize=120, stretch="always")
 
-        # graph + event log side by side, each in a classic group box
+        # graph + event log side by side, each in a classic group box, always half and half
         bottom = tk.Frame(pane, bg=FACE)
+        bottom.grid_rowconfigure(0, weight=1)
+        bottom.grid_columnconfigure((0, 1), weight=1, uniform="half")
         gbox = tk.LabelFrame(bottom, text=" RTT History ", bg=FACE, bd=2, relief="groove")
-        gbox.pack(side="left", fill="both", expand=True, padx=(0, 3))
+        gbox.grid(row=0, column=0, sticky="nsew", padx=(0, 3))
         gwrap = tk.Frame(gbox, bd=2, relief="sunken")
         gwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        self.graph = tk.Canvas(gwrap, bg=SCREEN, highlightthickness=0, height=150)
+        self.graph = tk.Canvas(gwrap, bg=SCREEN, highlightthickness=0, height=150, width=200)
         self.graph.pack(fill="both", expand=True)
         self.graph_box = gbox
 
         lbox = tk.LabelFrame(bottom, text=" Event Log ", bg=FACE, bd=2, relief="groove")
-        lbox.pack(side="left", fill="both", expand=True, padx=(3, 0))
-        lwrap = tk.Frame(lbox, bd=2, relief="sunken")
+        lbox.grid(row=0, column=1, sticky="nsew", padx=(3, 0))
+        lwrap, self.logbox = screen_text(self, lbox, height=8, follow=True)
         lwrap.pack(fill="both", expand=True, padx=6, pady=(2, 6))
-        self.logbox = tk.Text(lwrap, bg=SCREEN, fg=GREEN, font=self.small_mono, bd=0,
-                              highlightthickness=0, height=8, width=40, wrap="none",
-                              cursor="arrow", state="disabled")
-        lsb = tk.Scrollbar(lwrap, orient="vertical", command=self.logbox.yview)
-        self.logbox.configure(yscrollcommand=lsb.set)
-        lsb.pack(side="right", fill="y")
-        self.logbox.pack(side="left", fill="both", expand=True)
+        self.logbox.configure(width=40)
         pane.add(bottom, minsize=110, height=200, stretch="always")
+
+    STATUS_WIDTHS = {"clock": 8, "interval": 10, "loss": 18, "down": 7, "up": 6, "targets": 9}
 
     def build_statusbar(self):
         bar = tk.Frame(self.root, bg=FACE)
-        bar.pack(side="bottom", fill="x", padx=2, pady=(0, 2))
-        tk.Label(bar, text="", bg=FACE, width=2).pack(side="right")   # size-grip spot
+        bar.pack(side="bottom", fill="x", padx=(2, 0), pady=(2, 0))
+        SizeGrip(bar, self.root, self.grip).pack(side="right", anchor="se")
         self.status = {}
+        self.wan_texts = ["Public IP: checking...", "checking..."]     # longest first, see fit_wan
         # packed from the right, so in a narrow window the message on the left gives way first
-        for key, width in (("clock", 9), ("interval", 12), ("loss", 22), ("down", 8), ("up", 7),
-                           ("targets", 11), ("wan", None), ("msg", None)):
+        for key in ("clock", "interval", "loss", "down", "up", "targets", "wan", "msg"):
             lbl = tk.Label(bar, text="", bg=FACE, bd=1, relief="sunken", anchor="w",
-                           padx=3, width=width)
+                           padx=4, pady=1, width=self.STATUS_WIDTHS.get(key))
             if key == "msg":
-                lbl.pack(side="left", fill="x", expand=True, padx=(0, 2))
+                lbl.pack(side="left", fill="x", expand=True, padx=(0, 2), pady=(0, 2))
             else:
-                lbl.pack(side="right", padx=(0, 2))
+                lbl.pack(side="right", padx=(0, 2), pady=(0, 2))
             self.status[key] = lbl
         wan = self.status["wan"]
         for button in ("<Button-1>", "<Button-3>"):
             wan.bind(button, self.wan_popup)
-        if self.wan_on:
-            wan.config(text="Public IP: checking...")
-        else:
+        if not self.wan_on:
             wan.pack_forget()
 
     def bind_keys(self):
@@ -1981,12 +2088,13 @@ class App:
 
     def apply_top(self):
         self.root.attributes("-topmost", self.on_top.get())
+        self.top_button.set_down(self.on_top.get())
         self.persist()
 
     def toggle_top(self):
         self.on_top.set(not self.on_top.get())
         self.apply_top()
-        self.flash("Always on top " + ("ON." if self.on_top.get() else "OFF."))
+        self.flash("Always on top " + ("on." if self.on_top.get() else "off."))
 
     def persist(self):
         self.settings.update(interval=core.INTERVAL, on_top=self.on_top.get(),
@@ -2023,7 +2131,7 @@ class App:
         self.wan_on = self.v_wan.get()
         lbl = self.status["wan"]
         if self.wan_on:
-            lbl.pack(side="right", padx=(0, 2), before=self.status["msg"])
+            lbl.pack(side="right", padx=(0, 2), pady=(0, 2), before=self.status["msg"])
             self.refresh_wan()
         else:
             lbl.pack_forget()
@@ -2058,7 +2166,7 @@ class App:
             self.wan_kick.wait(WAN_POLL)
 
     def refresh_wan(self):
-        self.status["wan"].config(text="Public IP: checking...")
+        self.wan_texts = ["Public IP: checking...", "checking..."]
         self.wan_kick.set()
 
     def show_wan(self, addr, place):
@@ -2066,11 +2174,13 @@ class App:
         if not self.wan_on:
             return
         if not addr:
-            self.status["wan"].config(text="Public IP: no answer")
+            self.wan_texts = ["Public IP: no answer", "no answer"]
             return
         where = ", ".join(p for p in (place.get("city"), place.get("country")) if p)
         shown = addr + (f" - {where}" if where else "")
-        self.status["wan"].config(text=f"Public IP {shown}")
+        country = place.get("country")
+        self.wan_texts = list(dict.fromkeys([f"Public IP {shown}", shown, f"{addr} - {country}" if country
+                                             else addr, addr]))
         if not self.wan:
             self.log(f"public IP {shown}", AMBER)
         elif addr != self.wan[0]:
@@ -2241,11 +2351,22 @@ class App:
         # which opens an empty gap under the header
         if self.list.canvasy(0) < 0:
             self.list.yview_moveto(0)
-        self.refresh()      # move the header and draw the rows that just came into view
+        self.refresh()      # draw the rows that just came into view
 
     def row_at(self, y):
-        i = int((self.list.canvasy(y) - self.header_h) // self.row_h)
-        return self.rows[i] if 0 <= i < len(self.rows) and y > self.header_h else None
+        i = int(self.list.canvasy(y) // self.row_h)
+        return self.rows[i] if 0 <= i < len(self.rows) else None
+
+    def see_row(self, i):
+        """Scroll the list just far enough that row i is in view."""
+        c = self.list
+        total = len(self.rows) * self.row_h + 4
+        top, bot = i * self.row_h, (i + 1) * self.row_h
+        view = c.canvasy(0)
+        if top < view:
+            c.yview_moveto(top / total)
+        elif bot > view + c.winfo_height():
+            c.yview_moveto((bot - c.winfo_height()) / total)
 
     def on_click(self, event):
         self.list.focus_set()
@@ -2265,21 +2386,23 @@ class App:
         if not self.rows or self.root.focus_get() is self.entry:
             return
         i = self.rows.index(self.selected) if self.selected in self.rows else -1
-        self.selected = self.rows[max(0, min(len(self.rows) - 1, i + delta))]
+        i = max(0, min(len(self.rows) - 1, i + delta))
+        self.selected = self.rows[i]
+        self.see_row(i)
         self.refresh()
 
     # ---- log / status ---------------------------------------------------
 
     def log(self, text, colour=GREEN):
-        tag = colour
-        self.logbox.configure(state="normal")
-        self.logbox.tag_configure(tag, foreground=colour)
-        self.logbox.insert("end", f"{datetime.now():%H:%M:%S}  {text}\n", tag)
-        lines = int(self.logbox.index("end-1c").split(".")[0])
+        t = self.logbox
+        t.configure(state="normal")
+        new = "" if t.compare("end-1c", "==", "1.0") else "\n"     # no empty last line below the newest
+        t.insert("end", f"{new}{datetime.now():%H:%M:%S}  {text}", text_tag(t, colour, 10))
+        lines = int(t.index("end-1c").split(".")[0])
         if lines > LOG_LINES:
-            self.logbox.delete("1.0", f"{lines - LOG_LINES}.0")
-        self.logbox.see("end")
-        self.logbox.configure(state="disabled")
+            t.delete("1.0", f"{lines - LOG_LINES + 1}.0")
+        t.see("end")
+        t.configure(state="disabled")
 
     def clear_log(self):
         self.logbox.configure(state="normal")
@@ -2410,9 +2533,9 @@ class App:
         up = sum(1 for h, t in items if t["up"] is not None and not self.alarm.get(h))
         sent = sum(t["sent"] for _, t in items)
         lost = sum(t["lost"] for _, t in items)
-        s = self.status
+        s, f = self.status, self.ui_font
         hint = "Ready - Target box takes IPs, hostnames, host:port or CIDRs"
-        idle = hint if self.ui_font.measure(hint) + 8 <= s["msg"].winfo_width() else "Ready"
+        idle = hint if f.measure(hint) + 8 <= s["msg"].winfo_width() else "Ready"
         if s["msg"].cget("text") in ("", hint, "Ready") and s["msg"].cget("text") != idle:
             s["msg"].config(text=idle)      # the hint only where it fits, never cut off
         for key, opts in (("targets", {"text": f"{len(items)} targets"}),
@@ -2421,9 +2544,12 @@ class App:
                           ("loss", {"text": f"Lost {lost}/{sent} ({core.pct(lost, sent)})"}),
                           ("interval", {"text": f"Interval {core.INTERVAL:g}s"}),
                           ("clock", {"text": datetime.now().strftime("%H:%M:%S")})):
+            # a field grows with its text instead of cutting it off
+            opts["width"] = max(self.STATUS_WIDTHS[key], -(-f.measure(opts["text"]) // f.measure("0")) + 1)
             changed = {k: v for k, v in opts.items() if s[key].cget(k) != v}
             if changed:     # Tk repaints a widget on every configure, even with the same text
                 s[key].config(**changed)
+        self.fit_wan()
         title = f"{APP} - {up}/{len(items)} up"
         if down:
             title += f" - {down} DOWN"
@@ -2434,6 +2560,17 @@ class App:
             self.tray.icon = tray_image(bool(down))
             self.tray.title = title
 
+    def fit_wan(self):
+        """The public IP field shows the fullest text that fits next to the other fields."""
+        s, f = self.status, self.ui_font
+        if not self.wan_on:
+            return
+        others = sum(w.winfo_reqwidth() + 2 for k, w in s.items() if k not in ("wan", "msg"))
+        room = s["wan"].master.winfo_width() - others - self.grip - f.measure("Ready") - 24
+        text = next((t for t in self.wan_texts if f.measure(t) + 10 <= room), self.wan_texts[-1])
+        if s["wan"].cget("text") != text:
+            s["wan"].config(text=text)
+
     def draw_list(self):
         c = self.list
         c.delete("all")
@@ -2441,28 +2578,34 @@ class App:
         cw = f.measure("0")
         lh = f.metrics("linespace")
         self.row_h = lh + 4
-        self.header_h = self.ui_font.metrics("linespace") + 6
         items = getattr(self, "items", [])
         self.rows = [h for h, _ in items]
         cell = cw - 1
         avail = c.winfo_width()
 
+        # every column as wide as its longest value, nothing is cut off. The loss strip takes what
+        # is left (at least 20 pings); DNS comes last, so in a narrow window it is the one that
+        # moves out of view - fully, never half - and the list scrolls sideways to it
         hostw = max([len(h) for h in self.rows] + [16])
-        cols = [("#", 4 * cw, "e"), ("Host", (hostw + 2) * cw, "w"), ("DNS", 0, "w"),
-                ("Status", 9 * cw, "w"), ("RTT", 9 * cw, "e"), ("Loss", 7 * cw, "e"),
-                ("Since", 11 * cw, "w")]
-        # DNS column: as wide as the longest name, but never squeezing the loss strip below 20
-        others = sum(w for _, w, _ in cols) + 4 + 20 * cell + 2 * cw
         names = [self.names.get(h, "") for h in self.rows]
-        dnsw = max(8, min(max([len(n) for n in names] + [8]), (avail - others) // cw - 2, 40))
-        cols[2] = ("DNS", (dnsw + 2) * cw, "w")
-        # the loss strip takes whatever width is left, so a bigger window shows more pings
-        fixed = sum(w for _, w, _ in cols) + 4
-        slots = max(20, min(GRAPH_POINTS, (avail - fixed - 2 * cw) // cell))
-        cols.append((f"Last {slots} pings", slots * cell + 2 * cw, "w"))
+        dns = ("DNS", (max([len(n) for n in names] + [8]) + 2) * cw, "w")
+        cols = [("#", max(4, len(str(len(items))) + 2) * cw, "e"), ("Host", (hostw + 2) * cw, "w"),
+                ("Status", 9 * cw, "w"), ("RTT", 9 * cw, "e"), ("Loss", 7 * cw, "e"), ("Since", 11 * cw, "w")]
+        base = sum(w for _, w, _ in cols)
+        room = avail - base - 8 - 2 * cw        # 4 left margin, 4 spare at the right end
+        fits = (room - dns[1]) // cell >= 20
+        slots = max(20, min(GRAPH_POINTS, (room - dns[1] if fits else room) // cell))
+        strip = slots * cell + 2 * cw
+        if not fits:    # the strip reaches the right edge, so DNS starts just out of view
+            strip = max(strip, avail - base - 3)
+        cols += [(f"Last {slots} pings", strip, "w"), dns]
         width = max(avail, sum(w for _, w, _ in cols) + 8)
+        if width > avail + 1:
+            self.list_hsb.grid()
+        else:
+            self.list_hsb.grid_remove()
 
-        y = self.header_h
+        y = 0
         view_top = c.canvasy(0)
         view_bot = view_top + c.winfo_height()
         for i, (host, t) in enumerate(items):
@@ -2475,11 +2618,20 @@ class App:
                 c.create_rectangle(0, top, width, bot - 1, fill=NAVY, outline="")
                 c.create_rectangle(1, top, width - 1, bot - 2, outline=AMBER, dash=(1, 1))
             since = self.since.get(host) or t["since"]
-            name = names[i] if len(names[i]) <= dnsw else names[i][:dnsw - 2] + ".."
-            values = [str(i + 1), host, name, status, t["rtt"], core.pct(t["lost"], t["sent"]),
-                      since.strftime("%H:%M:%S") if since else "-"]
+            values = [str(i + 1), host, status, t["rtt"], core.pct(t["lost"], t["sent"]),
+                      since.strftime("%H:%M:%S") if since else "-", None, names[i]]
             x = 4
             for (col, w, anchor), val in zip(cols, values):
+                if val is None:     # loss strip: one cell per ping, newest on the right
+                    seen = self.samples.get(host)
+                    hist = [up for up, _ in seen][-slots:] if seen else t["hist"]
+                    sx = x + (slots - len(hist)) * cell
+                    for ok in hist:
+                        c.create_rectangle(sx, top + 3, sx + cw - 3, bot - 4,
+                                           fill=DIMGREEN if ok else RED, outline="")
+                        sx += cell
+                    x += w
+                    continue
                 tx = x + w - cw if anchor == "e" else x
                 colour = fg
                 if col == "Status":
@@ -2491,32 +2643,25 @@ class App:
                     colour = DIMGREEN if fg == GREEN else fg
                 c.create_text(tx, mid, text=val, anchor=anchor, font=f, fill=colour)
                 x += w
-            # loss strip: one cell per ping, newest on the right
-            seen = self.samples.get(host)
-            hist = [up for up, _ in seen][-slots:] if seen else t["hist"]
-            x += (slots - len(hist)) * cell
-            for ok in hist:
-                c.create_rectangle(x, top + 3, x + cw - 3, bot - 4,
-                                   fill=DIMGREEN if ok else RED, outline="")
-                x += cell
 
         if not items:
-            c.create_text(20, self.header_h + 20, anchor="w", font=f, fill=DIMGREEN,
+            c.create_text(20, 10, anchor="nw", font=f, fill=DIMGREEN, width=max(avail - 40, 100),
                           text="No targets.  Type an address into the Target box and press Enter.")
 
-        # header drawn last so it stays on top; pinned to the visible top edge
-        oy = c.canvasy(0)
+        head = self.list_head
+        head.delete("all")
         x = 0
         for i, (name, w, anchor) in enumerate(cols):
             ww = w + 4 if i == 0 else w
             if i == len(cols) - 1:
                 ww = width - x
-            bevel(c, x, oy, x + ww, oy + self.header_h)
+            bevel(head, x, 0, x + ww, self.header_h)
             tx = x + ww - 6 if anchor == "e" else x + 6
-            c.create_text(tx, oy + self.header_h // 2, text=name, anchor=anchor,
-                          font=self.ui_font, fill=DARK)
+            head.create_text(tx, self.header_h // 2, text=name, anchor=anchor, font=self.ui_font, fill=DARK)
             x += ww
-        c.configure(scrollregion=(0, 0, width, y + len(items) * self.row_h + 4))
+        head.configure(scrollregion=(0, 0, width, self.header_h))
+        c.configure(scrollregion=(0, 0, width, len(items) * self.row_h + 4))
+        head.xview_moveto(c.xview()[0])
 
     def draw_graph(self):
         g = self.graph
@@ -2525,7 +2670,12 @@ class App:
         if w < 20 or h < 20:
             return
         host = self.selected
-        self.graph_box.config(text=f" RTT History - {host} " if host else " RTT History ")
+        # the group box title shrinks to what fits instead of being cut off by the box
+        titles = [f" RTT History - {host} ", f" {host} "] if host else []
+        room = self.graph_box.winfo_width() - 24
+        title = next((t for t in titles if self.ui_font.measure(t) <= room), " RTT History ")
+        if self.graph_box.cget("text") != title:
+            self.graph_box.config(text=title)
         step = 12
         # the last GRAPH_WINDOW samples always span the full width, whatever the window size
         dx = (w - 4) / (GRAPH_WINDOW - 1)
@@ -2558,19 +2708,22 @@ class App:
         elif poly:
             g.create_rectangle(poly[0][0] - 1, poly[0][1] - 1, poly[0][0] + 1,
                                poly[0][1] + 1, fill=GREEN, outline="")
+        f = self.small_mono
         slow = self.slow_ms.get()
         if slow and slow < top:
             sy = h - 2 - (slow / top) * (h - 14)
             g.create_line(0, sy, w, sy, fill=DIMYELLOW, dash=(4, 3))
-            g.create_text(w - 4, sy - 2, anchor="se", fill=DIMYELLOW, font=self.small_mono,
-                          text=f"slow {slow} ms")
-        g.create_text(4, 3, anchor="nw", fill=GREEN, font=self.small_mono,
-                      text=f"{top:.0f} ms")
-        g.create_text(4, h - 3, anchor="sw", fill=GREEN, font=self.small_mono, text="0")
+            label(g, w - 4, sy - 2, f"slow {slow} ms", "se", DIMYELLOW, f)
+        scale = label(g, 4, 3, f"{top:.0f} ms", "nw", GREEN, f)
+        label(g, 4, h - 3, "0", "sw", GREEN, f)
         if values:
-            g.create_text(w - 4, 3, anchor="ne", fill=GREEN, font=self.small_mono,
-                          text=f"min {min(values):.1f}  avg {sum(values) / len(values):.1f}"
-                               f"  max {max(values):.1f} ms")
+            stats = (f"min {min(values):.1f}  avg {sum(values) / len(values):.1f}  max {max(values):.1f} ms",
+                     f"avg {sum(values) / len(values):.1f}  max {max(values):.1f} ms",
+                     f"avg {sum(values) / len(values):.1f} ms")
+            room = w - 4 - g.bbox(scale)[2] - 12      # never on top of the scale on the left
+            text = next((t for t in stats if f.measure(t) <= room), None)
+            if text:
+                label(g, w - 4, 3, text, "ne", GREEN, f)
 
 
 def main():
