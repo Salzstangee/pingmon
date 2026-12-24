@@ -30,11 +30,11 @@ by name (DOWN only there means DNS trouble) and Cloudflare over IPv6 (left out w
 has no IPv6 route); **Local Network** adds this PC's default gateway and DNS servers.
 Together they show whether a problem sits in the LAN, at the router or beyond.
 
-The status bar shows the **public IP** of the connection with city and country (*View →
-Show Public IP*). PingMon asks api.ipify.org every 5 minutes and at once when the PC changes
-networks (other Wi-Fi, VPN on or off), and ipinfo.io once per new address where it is; a change
-goes into the event log. Click the field for region, provider, Copy and Refresh. For home
-connections the place is often just the provider's nearest hub.
+Click **Public IP** in the status bar to see the address of the connection with city and
+country, click again for region, provider and Copy. PingMon asks api.ipify.org for the address
+and ipinfo.io where it is. *View → Check Public IP Automatically* (off by default) repeats that
+every 5 minutes and at once when the PC changes networks (other Wi-Fi, VPN on or off), and logs
+every change. For home connections the place is often just the provider's nearest hub.
 
 **Mini mode** (*View → Mini Mode*, Ctrl+M, toolbar *Mini* or the tray menu) swaps the window
 for a small always-on-top list: status, RTT and the last 12 pings per host, with a caption
@@ -58,6 +58,20 @@ enabling autostart, since the Run entry points at that exact path. On Windows 11
 new tray icons sit behind the `^` arrow until you drag them out once.
 
 The console version (`pingmon.py`) was dropped in 2.0.0; v1.7.0 is the last release with it.
+
+## What PingMon does on a PC
+
+For IT departments and anyone whose security software asks. PingMon runs as a normal user and
+never needs admin rights. The exe is not signed yet; its SHA-256 is on the
+[release page](https://github.com/Salzstangee/pingmon/releases/latest).
+
+| | |
+|---|---|
+| On its own | pings the targets in the list (ICMP, or TCP for `host:port`) and looks up their DNS names; asks github.com for a new version at startup (*Settings → Check for Updates on Startup*) |
+| Only when asked | network sweep, port scan, `tracert`, public IP (api.ipify.org, else checkip.amazonaws.com or ipv4.icanhazip.com; ipinfo.io), download of an update from github.com |
+| Files | `~/.pingmon_targets`, `~/.pingmon_settings.json`; an update replaces `PingMon.exe` itself; being a single file, the exe unpacks to `%TEMP%\_MEI...` while it runs |
+| Registry | `HKCU\...\Run\PingMon`, only with *Start with Windows* |
+| Listens on | `127.0.0.1:47231`, so that a second start brings up the first window; not reachable from outside |
 
 ## Run from source and build
 

@@ -36,7 +36,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "PingMon"
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/pingmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
@@ -46,13 +46,14 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULTS = {"autostart": False, "start_minimized": True, "close_to_tray": False,
             "notify": True, "interval": 1.0, "beep": False, "on_top": False,
             "check_updates": True, "slow_ms": 100, "mini": False, "mini_pos": None,
-            "public_ip": True}
+            "public_ip": True, "auto_public_ip": False}
 REFRESH_MS = 250        # UI poll rate
 GRAPH_POINTS = 600      # samples kept per host (feeds the graph and the wide loss strip)
 GRAPH_WINDOW = 300      # samples the RTT graph spreads across its full width
 LOG_LINES = 500         # event log length
 DOWN_AFTER = 2          # lost pings in a row before a host is DOWN (beep, toast, red tray icon)
-WAN_EVERY = 300         # seconds between public IP checks; at once when this PC's network changes
+WAN_EVERY = 300         # seconds between automatic public IP checks (off by default: security
+                        # software takes unasked calls to such services for malware looking around)
 WAN_RETRY = 30          # first retry after a failed check, doubling up to WAN_EVERY
 WAN_PLACE_RETRY = 1800  # after a failed ipinfo.io lookup: 1000 a day per public IP, shared by all behind it
 WAN_POLL = 5            # seconds between looks at this PC's own address (nothing is sent)
@@ -1201,6 +1202,8 @@ class HostInfo(tk.Toplevel):
         self.tools.out("Scan Ports  tries the usual TCP ports: which services answer.", "dim", indent=12)
         self.tools.out("Find MTU    looks for the biggest packet that gets through unfragmented.",
                        "dim", indent=12)
+        self.tools.out("On a company PC ask IT before a port scan: security software reports it.",
+                       "dim", indent=12)
 
         def button(text, cmd, side="left"):
             b = tk.Button(btns, text=text, width=12, bg=FACE, activebackground=FACE, command=cmd)
@@ -1676,7 +1679,8 @@ class App:
         self.v_updates = tk.BooleanVar(value=st["check_updates"])
         self.slow_ms = tk.IntVar(value=st["slow_ms"])
         self.v_wan = tk.BooleanVar(value=st["public_ip"])
-        self.wan_on = st["public_ip"]   # the same, for the lookup thread
+        self.v_wan_auto = tk.BooleanVar(value=st["auto_public_ip"])
+        self.wan_on, self.wan_auto = st["public_ip"], st["auto_public_ip"]  # the same, for the lookup thread
         root.attributes("-topmost", self.on_top.get())
 
         self.build_menu()
@@ -1764,8 +1768,10 @@ class App:
                           command=self.apply_top)
         v.add_checkbutton(label="Beep on Host Down", underline=0, variable=self.beep,
                           command=self.persist)
-        v.add_checkbutton(label="Show Public IP (asks ipify.org, ipinfo.io)", underline=12,
-                          variable=self.v_wan, command=self.toggle_wan)
+        v.add_checkbutton(label="Show Public IP", underline=12, variable=self.v_wan,
+                          command=self.toggle_wan)
+        v.add_checkbutton(label="Check Public IP Automatically (asks ipify.org, ipinfo.io)", underline=0,
+                          variable=self.v_wan_auto, command=self.toggle_wan_auto)
         v.add_separator()
         v.add_command(label="Clear Event Log", underline=6, command=self.clear_log)
         m.add_cascade(label="View", underline=0, menu=v)
@@ -1892,6 +1898,8 @@ class App:
         self.logbox.configure(width=40)
         pane.add(bottom, minsize=110, height=200, stretch="always")
 
+    WAN_IDLE = ["Public IP: click to check", "click to check", "Public IP"]     # longest first, see fit_wan
+    WAN_CHECKING = ["Public IP: checking...", "checking..."]
     STATUS_WIDTHS = {"clock": 8, "interval": 10, "loss": 18, "down": 7, "up": 6, "targets": 9}
 
     def build_statusbar(self):
@@ -1899,7 +1907,7 @@ class App:
         bar.pack(side="bottom", fill="x", padx=(2, 0), pady=(2, 0))
         SizeGrip(bar, self.root, self.grip).pack(side="right", anchor="se")
         self.status = {}
-        self.wan_texts = ["Public IP: checking...", "checking..."]     # longest first, see fit_wan
+        self.wan_texts = self.WAN_CHECKING if self.wan_auto else self.WAN_IDLE
         # packed from the right, so in a narrow window the message on the left gives way first
         for key in ("clock", "interval", "loss", "down", "up", "targets", "wan", "msg"):
             lbl = tk.Label(bar, text="", bg=FACE, bd=1, relief="sunken", anchor="w",
@@ -1984,8 +1992,9 @@ class App:
         e = tk.Entry(body, width=26, bd=2, relief="sunken", font=self.mono,
                      highlightthickness=0)
         e.grid(row=1, column=1, sticky="w", pady=(4, 2))
-        tk.Label(body, text="Only addresses that answer are added.", bg=FACE,
-                 fg=SHADOW).grid(row=2, column=1, sticky="w")
+        tk.Label(body, text="Only addresses that answer are added. On a company\n"
+                            "network ask IT first: a sweep looks like an attack.", bg=FACE,
+                 fg=SHADOW, justify="left").grid(row=2, column=1, sticky="w")
         btns = tk.Frame(body, bg=FACE)
         btns.grid(row=3, column=0, columnspan=2, pady=(12, 0))
 
@@ -2102,7 +2111,7 @@ class App:
                              start_minimized=self.v_minimized.get(),
                              close_to_tray=self.v_close_tray.get(), notify=self.v_notify.get(),
                              check_updates=self.v_updates.get(), slow_ms=self.slow_ms.get(),
-                             public_ip=self.v_wan.get())
+                             public_ip=self.v_wan.get(), auto_public_ip=self.v_wan_auto.get())
         save_settings(self.settings)
 
     def toggle_autostart(self):
@@ -2132,20 +2141,36 @@ class App:
         lbl = self.status["wan"]
         if self.wan_on:
             lbl.pack(side="right", padx=(0, 2), pady=(0, 2), before=self.status["msg"])
-            self.refresh_wan()
+            if self.wan_auto:
+                self.refresh_wan()
         else:
             lbl.pack_forget()
         self.persist()
 
+    def toggle_wan_auto(self):
+        self.wan_auto = self.v_wan_auto.get()
+        if self.wan_auto and not self.wan_on:   # nothing to see without the field
+            self.v_wan.set(True)
+            self.toggle_wan()
+        elif self.wan_auto:
+            self.refresh_wan()
+        self.persist()
+
     def watch_wan(self):
-        """Public IP for the status bar: at start, every WAN_EVERY s, on Refresh Now and at once
-        when this PC's own address towards the internet changes (other network, VPN up or down)."""
+        """Public IP for the status bar, on a click or Check Now. Only with Check Public IP Automatically
+        also at start, every WAN_EVERY s and at once when this PC's own address towards the internet
+        changes (other network, VPN up or down); without it such a change just clears the old answer."""
         local, due, wait, places, place_due = None, 0.0, WAN_RETRY, {}, {}
         while not core.stop.is_set():
             here = local_address("1.1.1.1")     # asks the routing table, sends nothing
             kicked = self.wan_kick.is_set()
-            if self.wan_on and (kicked or here != local or time.monotonic() >= due):
+            if kicked:      # also when the field is hidden meanwhile, or wait() below never waits
                 self.wan_kick.clear()
+            if not self.wan_auto and not kicked:
+                if here != local:
+                    local = here
+                    self.events.put(("wan_idle",))
+            elif self.wan_on and (kicked or here != local or time.monotonic() >= due):
                 local = here
                 try:
                     addr = public_ip()
@@ -2155,7 +2180,7 @@ class App:
                     wait = min(wait * 2, WAN_EVERY)     # 30 s, 1, 2, 4, then every 5 min
                 else:
                     wait = WAN_RETRY
-                    # ipinfo.io once per new address; after a failure again in 30 min or on Refresh
+                    # ipinfo.io once per new address; after a failure again in 30 min or on Check Now
                     if addr not in places and (kicked or time.monotonic() >= place_due.get(addr, 0)):
                         try:
                             places[addr] = ip_place(addr)
@@ -2166,7 +2191,7 @@ class App:
             self.wan_kick.wait(WAN_POLL)
 
     def refresh_wan(self):
-        self.wan_texts = ["Public IP: checking...", "checking..."]
+        self.wan_texts = self.WAN_CHECKING
         self.wan_kick.set()
 
     def show_wan(self, addr, place):
@@ -2188,7 +2213,10 @@ class App:
         self.wan = (addr, place)
 
     def wan_popup(self, event):
-        """Click on the public IP: where it is and whose network, Copy, Refresh Now."""
+        """Click on the public IP: where it is and whose network, Copy, Check Now. The first click checks."""
+        if self.wan_texts is self.WAN_IDLE and event.num == 1:
+            self.refresh_wan()
+            return
         m, place = self.wan_menu, self.wan[1] if self.wan_ok else {}
         m.delete(0, "end")
         for line in (", ".join(p for p in (place.get("city"), place.get("region"),
@@ -2199,7 +2227,8 @@ class App:
             m.add_separator()
         m.add_command(label="Copy Public IP", command=self.copy_wan,
                       state="normal" if self.wan_ok else "disabled")
-        m.add_command(label="Refresh Now", command=self.refresh_wan)
+        m.add_command(label="Check Now", command=self.refresh_wan)
+        m.add_checkbutton(label="Check Automatically", variable=self.v_wan_auto, command=self.toggle_wan_auto)
         m.tk_popup(event.x_root, event.y_root)
 
     def quiet_update_check(self):
@@ -2431,6 +2460,8 @@ class App:
                          AMBER)
             elif ev[0] == "wan":
                 self.show_wan(*ev[1:])
+            elif ev[0] == "wan_idle":
+                self.wan_ok, self.wan_texts = False, self.WAN_IDLE
         with core.lock:
             items = [(h, dict(t, hist=list(t["hist"]))) for h, t in core.targets.items()]
         live = {h for h, _ in items}

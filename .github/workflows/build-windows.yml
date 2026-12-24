@@ -102,6 +102,10 @@ jobs:
               errors = []
               root = tk.Tk()
               root.report_callback_exception = lambda *exc: errors.append(exc)
+              # the public IP services are asked on a click, never unasked: security software reports that
+              asked = []
+              gui.public_ip = lambda: asked.append("ip") or "192.0.2.1"
+              gui.ip_place = lambda addr: asked.append("place") or {"city": "Testtown", "country": "XX"}
               app = gui.App(root)
               real = {"list": app.draw_list, "graph": app.draw_graph}
               draws = dict.fromkeys(real, 0)
@@ -146,6 +150,17 @@ jobs:
                   run(0.6)
                   assert draws["list"] > d["list"], f"not redrawn after {state}"
 
+              assert not asked and app.wan_texts is app.WAN_IDLE, ("public IP asked unasked", asked, app.wan_texts)
+              app.wan_popup(type("Click", (), {"num": 1}))
+              run(1)
+              assert asked == ["ip", "place"] and "Testtown" in app.status["wan"].cget("text"), (asked, app.wan_texts)
+              app.v_wan_auto.set(True)
+              app.toggle_wan_auto()
+              run(1)
+              assert asked == ["ip", "place", "ip"], asked      # the place only once per address
+              app.v_wan_auto.set(False)
+              app.toggle_wan_auto()
+
               app.enter_mini()
               run(0.3)
               m, painted, mini_draw = app.mini, [], app.mini.draw
@@ -176,7 +191,32 @@ jobs:
               annotate("error", traceback.format_exc()[-1500:])
               os._exit(1)
           os._exit(0)
-      - run: pyinstaller --onefile --windowed --name PingMon --icon pingmon.ico --hidden-import pystray._win32 pingmon_gui.pyw
+      - name: Write the version info of the exe      # without it security software sees an anonymous file
+        shell: python
+        run: |
+          import re
+          version = re.search(r'^VERSION = "([^"]+)"', open("pingmon_gui.pyw", encoding="utf-8").read(), re.M).group(1)
+          nums = tuple(([int(n) for n in version.split(".")] + [0] * 4)[:4])
+          fields = {"CompanyName": "Salzstangee", "ProductName": "PingMon", "FileDescription": "PingMon - ping monitor",
+                    "FileVersion": version, "ProductVersion": version, "InternalName": "PingMon",
+                    "OriginalFilename": "PingMon.exe", "LegalCopyright": "Copyright (c) 2026 Salzstangee, MIT License",
+                    "Comments": "https://github.com/Salzstangee/pingmon"}
+          strings = ", ".join(f"StringStruct({k!r}, {v!r})" for k, v in fields.items())
+          with open("version_info.txt", "w", encoding="utf-8") as fh:
+              fh.write(f"VSVersionInfo(ffi=FixedFileInfo(filevers={nums}, prodvers={nums}, mask=0x3f, flags=0x0, "
+                       f"OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)), "
+                       f"kids=[StringFileInfo([StringTable('040904B0', [{strings}])]), "
+                       f"VarFileInfo([VarStruct('Translation', [0x0409, 1200])])])")
+      - run: pyinstaller --onefile --windowed --name PingMon --icon pingmon.ico --version-file version_info.txt --hidden-import pystray._win32 pingmon_gui.pyw
+      - name: Check the version info of the exe
+        shell: python
+        run: |
+          import pefile, re
+          version = re.search(r'^VERSION = "([^"]+)"', open("pingmon_gui.pyw", encoding="utf-8").read(), re.M).group(1)
+          info = {k.decode(): v.decode() for group in pefile.PE(r"dist\PingMon.exe").FileInfo for part in group
+                  if part.Key == b"StringFileInfo" for table in part.StringTable for k, v in table.entries.items()}
+          assert info.get("ProductName") == "PingMon" and info.get("FileVersion") == version, info
+          print(f"::notice::version info: {info['FileDescription']} {info['FileVersion']}, {info['CompanyName']}")
       - name: Smoke test the exe, also as restarted by an update
         shell: python
         run: |
