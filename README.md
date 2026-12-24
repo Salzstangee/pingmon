@@ -1,7 +1,9 @@
 # PingMon
 
-A ping monitor for Windows in the Win9x look: a list of hosts with who is up, down or slow, since
+A free ping monitor for Windows in the Win9x look: a list of hosts with who is up, down or slow, since
 when, the round-trip time and every lost ping, an RTT graph and an event log.
+[Try it in your browser](https://sonnleitner-it.de/en/pingmon.html) with made-up values
+([deutsch](https://sonnleitner-it.de/pingmon.html)).
 
 ![PingMon for Windows](docs/pingmon-gui.png)
 
