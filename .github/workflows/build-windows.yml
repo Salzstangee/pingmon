@@ -152,6 +152,12 @@ jobs:
                   assert draws["list"] > d["list"], f"not redrawn after {state}"
 
               assert not asked and app.wan_texts is app.WAN_IDLE, ("public IP asked unasked", asked, app.wan_texts)
+              # the field is hidden until View > Show Public IP
+              assert not app.wan_on and not app.status["wan"].winfo_ismapped(), "public IP shown by default"
+              app.v_wan.set(True)
+              app.toggle_wan()
+              run(0.5)
+              assert app.status["wan"].winfo_ismapped() and not asked, ("show public IP", asked)
               app.wan_popup(type("Click", (), {"num": 1}))
               run(1)
               assert asked == ["ip", "place"] and "Testtown" in app.status["wan"].cget("text"), (asked, app.wan_texts)

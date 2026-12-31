@@ -36,7 +36,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "PingMon"
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/pingmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
@@ -46,7 +46,7 @@ RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 DEFAULTS = {"autostart": False, "start_minimized": True, "close_to_tray": False,
             "notify": True, "interval": 1.0, "beep": False, "on_top": False,
             "check_updates": True, "slow_ms": 100, "mini": False, "mini_pos": None,
-            "public_ip": True, "auto_public_ip": False}
+            "public_ip": False, "auto_public_ip": False}
 REFRESH_MS = 250        # UI poll rate
 GRAPH_POINTS = 600      # samples kept per host (feeds the graph and the wide loss strip)
 GRAPH_WINDOW = 300      # samples the RTT graph spreads across its full width

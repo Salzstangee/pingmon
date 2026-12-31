@@ -24,11 +24,12 @@ by name (DOWN only there means DNS trouble) and Cloudflare over IPv6 (left out w
 has no IPv6 route); **Local Network** adds this PC's default gateway and DNS servers.
 Together they show whether a problem sits in the LAN, at the router or beyond.
 
-Click **Public IP** in the status bar to see the address of the connection with city and
-country, click again for region, provider and Copy. PingMon asks api.ipify.org for the address
-and ipinfo.io where it is. *View → Check Public IP Automatically* (off by default) repeats that
-every 5 minutes and at once when the PC changes networks (other Wi-Fi, VPN on or off), and logs
-every change. For home connections the place is often just the provider's nearest hub.
+*View → Show Public IP* (off by default) adds a **Public IP** field to the status bar. Click it
+to see the address of the connection with city and country, click again for region, provider and
+Copy. PingMon asks api.ipify.org for the address and ipinfo.io where it is. *View → Check Public
+IP Automatically* (off by default, also shows the field) repeats that every 5 minutes and at once
+when the PC changes networks (other Wi-Fi, VPN on or off), and logs every change. For home
+connections the place is often just the provider's nearest hub.
 
 **Mini mode** (*View → Mini Mode*, Ctrl+M, toolbar *Mini* or the tray menu) swaps the window
 for a small always-on-top list: status, RTT and the last 12 pings per host, with a caption
