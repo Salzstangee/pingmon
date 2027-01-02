@@ -36,7 +36,7 @@ except Exception:       # not installed, or no usable tray backend (pystray rais
     pystray = None
 
 APP = "PingMon"
-VERSION = "2.0.2"
+VERSION = "2.1.0"
 IS_WINDOWS = sys.platform == "win32"
 REPO = "https://github.com/Salzstangee/pingmon"
 SELF_UPDATE = IS_WINDOWS and getattr(sys, "frozen", False)    # only the exe can swap itself
@@ -358,13 +358,18 @@ def save_settings(settings):
         pass
 
 
-def launch_command():
-    """What the Run key starts: the exe itself, or pythonw + this script from source."""
+def launch_parts():
+    """(program, arguments) that start PingMon: the exe itself, or pythonw + this script from source."""
     if getattr(sys, "frozen", False):
-        return f'"{sys.executable}" --autostart'
+        return sys.executable, ""
     pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-    exe = pyw if os.path.exists(pyw) else sys.executable
-    return f'"{exe}" "{os.path.abspath(sys.argv[0])}" --autostart'
+    return pyw if os.path.exists(pyw) else sys.executable, f'"{os.path.abspath(sys.argv[0])}"'
+
+
+def launch_command():
+    """What the Run key starts."""
+    exe, args = launch_parts()
+    return " ".join(filter(None, (f'"{exe}"', args, "--autostart")))
 
 
 def autostart_get():
@@ -396,6 +401,75 @@ def autostart_set(on):
                 winreg.DeleteValue(key, APP)
             except FileNotFoundError:
                 pass
+
+
+def shortcut_path():
+    """PingMon.lnk in this user's Start menu (the folder can be redirected, so Windows is asked)."""
+    import ctypes
+    import uuid
+    programs = ctypes.create_string_buffer(uuid.UUID("A77F5D77-2E2B-44C3-A6A2-ABA601054A51").bytes_le, 16)
+    shell, ole = ctypes.OleDLL("shell32"), ctypes.WinDLL("ole32")
+    found = ctypes.c_void_p()
+    try:
+        shell.SHGetKnownFolderPath(programs, 0, None, ctypes.byref(found))
+        return os.path.join(ctypes.wstring_at(found.value), APP + ".lnk")
+    finally:
+        ole.CoTaskMemFree(found)
+
+
+def shortcut_exists():
+    try:
+        return IS_WINDOWS and os.path.exists(shortcut_path())
+    except OSError:
+        return False
+
+
+def shortcut_set(on):
+    """Create or delete the Start menu shortcut, with the Windows API and no helper script."""
+    path = shortcut_path()
+    if not on:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+        return
+    import ctypes
+    import uuid
+
+    def guid(text):
+        return ctypes.create_string_buffer(uuid.UUID(text).bytes_le, 16)
+
+    def call(obj, slot, *args):     # method number `slot` of a COM object; a failure raises OSError
+        vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+        kinds = [ctypes.c_wchar_p if isinstance(a, str) else ctypes.c_int if isinstance(a, int)
+                 else ctypes.c_void_p for a in args]
+        return ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, *kinds)(vtable[slot])(obj, *args)
+
+    def release(obj):
+        if obj:
+            vtable = ctypes.cast(obj, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtable[2])(obj)
+
+    exe, args = launch_parts()
+    ole = ctypes.WinDLL("ole32")
+    started = ole.CoInitialize(None) in (0, 1)      # S_OK, or S_FALSE: this thread already had COM
+    link, file = ctypes.c_void_p(), ctypes.c_void_p()
+    try:
+        err = ole.CoCreateInstance(guid("00021401-0000-0000-C000-000000000046"), None, 1,   # ShellLink
+                                   guid("000214F9-0000-0000-C000-000000000046"), ctypes.byref(link))
+        if err:
+            raise ctypes.WinError(err)
+        call(link, 20, exe)                         # IShellLinkW::SetPath
+        call(link, 11, args)                        # SetArguments
+        call(link, 9, os.path.dirname(exe))         # SetWorkingDirectory
+        call(link, 7, "Ping monitor for Windows")   # SetDescription
+        call(link, 0, guid("0000010B-0000-0000-C000-000000000046"), ctypes.byref(file))     # IPersistFile
+        call(file, 6, path, 1)                      # Save
+    finally:
+        release(file)
+        release(link)
+        if started:
+            ole.CoUninitialize()
 
 
 def claim_instance():
@@ -1673,6 +1747,7 @@ class App:
         self.on_top = tk.BooleanVar(value=st["on_top"])
         self.beep = tk.BooleanVar(value=st["beep"])
         self.v_autostart = tk.BooleanVar(value=st["autostart"])
+        self.v_shortcut = tk.BooleanVar(value=shortcut_exists())
         self.v_minimized = tk.BooleanVar(value=st["start_minimized"])
         self.v_close_tray = tk.BooleanVar(value=st["close_to_tray"])
         self.v_notify = tk.BooleanVar(value=st["notify"])
@@ -1702,6 +1777,8 @@ class App:
         if st["autostart"] and autostart_stale(autostart_get()):
             autostart_set(True)     # exe was moved: point the Run entry at the new path
             self.log("autostart entry updated to this program's location", AMBER)
+        if "\\winget\\packages\\" in sys.executable.lower() and not self.v_shortcut.get():
+            self.log("tip: Settings > Add to Start Menu lets Windows search find PingMon", AMBER)
         if st["mini"]:      # quit in mini mode last time
             self.enter_mini()
         elif "--autostart" in sys.argv and st["start_minimized"] and self.tray:
@@ -1776,8 +1853,11 @@ class App:
         v.add_command(label="Clear Event Log", underline=6, command=self.clear_log)
         m.add_cascade(label="View", underline=0, menu=v)
 
-        st = tk.Menu(m)
+        st = tk.Menu(m, postcommand=lambda: self.v_shortcut.set(shortcut_exists()))    # deleted by hand?
         tray = "normal" if pystray else "disabled"
+        st.add_checkbutton(label="Add to Start Menu", underline=0, variable=self.v_shortcut,
+                           command=self.toggle_shortcut,
+                           state="normal" if IS_WINDOWS else "disabled")
         st.add_checkbutton(label="Start with Windows", underline=0, variable=self.v_autostart,
                            command=self.toggle_autostart,
                            state="normal" if IS_WINDOWS else "disabled")
@@ -2114,19 +2194,37 @@ class App:
                              public_ip=self.v_wan.get(), auto_public_ip=self.v_wan_auto.get())
         save_settings(self.settings)
 
+    def place_ok(self, what):
+        """Ask before `what` is tied to an exe in Downloads or Temp, where it will not stay."""
+        where = sys.executable.lower()
+        if not getattr(sys, "frozen", False) or not ("\\downloads\\" in where or "\\temp\\" in where):
+            return True
+        return messagebox.askyesno(
+            APP, f"PingMon is running from\n{sys.executable}\n\n"
+                 f"The {what} will point to exactly this file. If you move or delete it "
+                 "later, it stops working.\n\n"
+                 "Better: move PingMon.exe to a fixed folder first "
+                 "(e.g. %LOCALAPPDATA%\\PingMon).\n\nContinue anyway?",
+            parent=self.root)
+
+    def toggle_shortcut(self):
+        on = self.v_shortcut.get()
+        if on and not self.place_ok("Start menu entry"):
+            self.v_shortcut.set(False)
+            return
+        try:
+            shortcut_set(on)
+        except OSError as e:
+            messagebox.showerror(APP, f"Could not change the Start menu entry:\n{e}", parent=self.root)
+            self.v_shortcut.set(shortcut_exists())
+            return
+        self.log("added to the Start menu" if on else "removed from the Start menu", AMBER)
+
     def toggle_autostart(self):
         on = self.v_autostart.get()
-        where = sys.executable.lower()
-        if on and getattr(sys, "frozen", False) and ("\\downloads\\" in where or "\\temp\\" in where):
-            if not messagebox.askyesno(
-                    APP, f"PingMon is running from\n{sys.executable}\n\n"
-                         "Autostart will point to exactly this file. If you move or delete it "
-                         "later, autostart stops working.\n\n"
-                         "Better: move PingMon.exe to a fixed folder first "
-                         "(e.g. %LOCALAPPDATA%\\PingMon).\n\nEnable autostart anyway?",
-                    parent=self.root):
-                self.v_autostart.set(False)
-                return
+        if on and not self.place_ok("autostart entry"):
+            self.v_autostart.set(False)
+            return
         try:
             autostart_set(on)
         except OSError as e:

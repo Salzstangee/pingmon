@@ -83,6 +83,26 @@ jobs:
           except OSError as e:      # ipinfo.io without a key may turn shared runner IPs away
               where = e
           print(f"::notice::public IP of the runner: {ip}, {where}")
+          import os, subprocess, tempfile     # Start menu shortcut, in a test folder
+          real = gui.shortcut_path()
+          assert real.endswith("PingMon.lnk") and os.path.isdir(os.path.dirname(real)), real
+          lnk = os.path.join(tempfile.mkdtemp(), "PingMon ü.lnk")
+          gui.shortcut_path = lambda: lnk
+          assert not gui.shortcut_exists()
+          for frozen in (False, True, True):      # the last one overwrites
+              sys.frozen = frozen
+              gui.shortcut_set(True)
+              read = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                     "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
+                                     "$s.TargetPath; $s.Arguments; $s.WorkingDirectory"],
+                                    env=dict(os.environ, LNK=lnk), capture_output=True, text=True).stdout
+              exe, args = gui.launch_parts()
+              assert [x.lower() for x in read.splitlines()] == [
+                  x.lower() for x in (exe, args, os.path.dirname(exe))], (read, exe, args)
+          del sys.frozen
+          gui.shortcut_set(False)
+          gui.shortcut_set(False)     # already gone: no error
+          assert not gui.shortcut_exists()
           print("gui ok", gui.VERSION, gui.dns_name("127.0.0.1"))
       - name: Smoke test the window refresh with a real Tk
         shell: python
@@ -107,7 +127,14 @@ jobs:
               asked = []
               gui.public_ip = lambda: asked.append("ip") or "192.0.2.1"
               gui.ip_place = lambda addr: asked.append("place") or {"city": "Testtown", "country": "XX"}
+              lnk = os.path.join(tempfile.mkdtemp(), "PingMon.lnk")
+              gui.shortcut_path = lambda: lnk
               app = gui.App(root)
+              assert not os.path.exists(lnk) and not app.v_shortcut.get(), "shortcut made unasked"
+              for on in (True, False):
+                  app.v_shortcut.set(on)
+                  app.toggle_shortcut()
+                  assert os.path.exists(lnk) == on, ("Start menu shortcut", on)
               real = {"list": app.draw_list, "graph": app.draw_graph}
               draws = dict.fromkeys(real, 0)
               def counted(name):

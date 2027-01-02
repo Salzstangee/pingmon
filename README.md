@@ -49,6 +49,7 @@ never needs admin rights. The exe is not signed yet; its SHA-256 is on the
 | On its own | pings the targets in the list (ICMP, or TCP for `host:port`) and looks up their DNS names; asks github.com for a new version at startup (*Settings → Check for Updates on Startup*) |
 | Only when asked | network sweep, port scan, `tracert`, public IP (api.ipify.org, else checkip.amazonaws.com or ipv4.icanhazip.com; ipinfo.io), download of an update from github.com |
 | Files | `~/.pingmon_targets`, `~/.pingmon_settings.json`; an update replaces `PingMon.exe` itself; being a single file, the exe unpacks to `%TEMP%\_MEI...` while it runs |
+| Start menu | a `PingMon` shortcut, only with *Settings → Add to Start Menu*; unticking it deletes it |
 | Registry | `HKCU\...\Run\PingMon`, only with *Start with Windows* |
 | Listens on | `127.0.0.1:47231`, so that a second start brings up the first window; not reachable from outside |
 

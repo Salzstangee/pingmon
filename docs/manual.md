@@ -37,7 +37,8 @@ that turns red while a host is down. Drag it anywhere; double-click a host or th
 button for the full window. PingMon remembers where it was and starts in mini mode if you
 quit in it.
 
-**Settings** menu: *Start with Windows* (per-user `HKCU\...\Run` entry,
+**Settings** menu: *Add to Start Menu* (so that Windows search finds PingMon, also after
+`winget install`; untick it before you uninstall), *Start with Windows* (per-user `HKCU\...\Run` entry,
 no admin), *Start Minimized to Tray*, *Close to Tray* (keeps monitoring in the
 background) and *Tray Notification on Host Down*. The tray icon turns red while
 a host is down; click it to open the window, right-click for Exit. Settings are
@@ -49,7 +50,7 @@ it, swaps `PingMon.exe` in place and restarts (autostart keeps working). PingMon
 checks quietly at startup and notes a new version in the event log.
 
 Put `PingMon.exe` in a fixed folder (e.g. `%LOCALAPPDATA%\PingMon`) before
-enabling autostart, since the Run entry points at that exact path. On Windows 11
+enabling autostart or adding it to the Start menu, since both point at that exact path. On Windows 11
 new tray icons sit behind the `^` arrow until you drag them out once.
 
 The console version (`pingmon.py`) was dropped in 2.0.0; v1.7.0 is the last release with it.
